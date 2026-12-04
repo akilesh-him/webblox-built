@@ -4,6 +4,8 @@
 FROM oven/bun:latest
 WORKDIR /app
 ENV NODE_ENV=production
+# Render (and similar hosts) route to $PORT and need a non-loopback bind.
+ENV HOST=0.0.0.0
 
 COPY package.json bun.lock* ./
 RUN bun install --frozen-lockfile || bun install
