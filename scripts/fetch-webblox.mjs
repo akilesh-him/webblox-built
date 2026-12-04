@@ -1,8 +1,9 @@
 // Pull Roblox's official browser client (binary type "WebClientApp") from
 // setup.rbxcdn.com into vendor/webblox/engine/, plus a pinned copy of its live
 // FFlags. The engine is an Emscripten build: WasmPlayer.js boots WebClient.js +
-// WebClient.wasm and prefetches every file listed in WebClient.metadata.json
-// from the same base URL.
+// WebClient.wasm and prefetches every file listed in its asset index
+// (WebClient.fsindex.txt, or WebClient.metadata.json on older engines) from
+// the same base URL.
 //
 // Run: bun run fetch:webblox [version-xxxxxxxxxxxxxxxx]
 // Without an argument the current production version is resolved from
@@ -25,8 +26,12 @@ const BINARY_TYPE = "WebClientApp";
 const CLIENT_VERSION_URL = `https://clientsettings.roblox.com/v2/client-version/${BINARY_TYPE}`;
 const FLAGS_URL = `https://clientsettingscdn.roblox.com/v2/settings/application/${BINARY_TYPE}`;
 const CDN = "https://setup.rbxcdn.com/webclient";
-// Loaded by WasmPlayer.js by name; everything else comes from the metadata list.
-const CORE = ["WasmPlayer.js", "WebClient.js", "WebClient.wasm", "WebClient.metadata.json", "audio-processor-fast.js"];
+// Loaded by WasmPlayer.js by name; everything else comes from the asset index.
+const CORE = ["WasmPlayer.js", "WebClient.js", "WebClient.wasm", "audio-processor-fast.js"];
+// Current engines ship WebClient.fsindex.txt: an "rbxfsindex 1" header followed
+// by one <weight>	<path>	<size> line per asset. Older engines ship the same
+// path/size pairs as JSON in WebClient.metadata.json. Only one is published.
+const ASSET_INDEX = ["WebClient.fsindex.txt", "WebClient.metadata.json"];
 const CONCURRENCY = 16;
 const RETRIES = 3;
 const VERSION_RE = /^version-[0-9a-f]{16}$/;
@@ -70,6 +75,31 @@ async function download(url, path, expectedSize) {
     }
   }
   throw new Error(`${url}: ${lastError.message}`);
+}
+
+// Both index formats reduce to { path, size } with absolute paths. The JSON one
+// lists them in full. fsindex stores each path as a shared prefix with the
+// previous line plus a suffix -- "<shared-length>\t<path-suffix>\t<size>" -- and
+// the first line shares nothing, so the result is rooted at "/" either way.
+function parseAssetIndex(name, text) {
+  if (name.endsWith(".json")) {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) throw new Error(`${name} is not a file list`);
+    return parsed.map((entry) => ({ path: entry?.path, size: entry?.size }));
+  }
+  const lines = text.split("\n");
+  if (lines[0].trim() !== "rbxfsindex 1") throw new Error(`${name}: unsupported header`);
+  let previous = "";
+  return lines.slice(1).filter((line) => line.trim()).map((line) => {
+    const [shared, suffix, size] = line.split("\t");
+    if (!/^[0-9]+$/.test(shared ?? "") || typeof suffix !== "string" || !/^[0-9]+$/.test(size ?? "")) {
+      throw new Error(`${name}: malformed line ${line}`);
+    }
+    const cut = Number(shared);
+    if (cut > previous.length) throw new Error(`${name}: shared prefix out of range in ${line}`);
+    previous = previous.slice(0, cut) + suffix;
+    return { path: previous, size: Number(size) };
+  });
 }
 
 async function pool(items, worker) {
@@ -123,6 +153,20 @@ async function main() {
     const fetched = await download(`${base}/${name}`, join(OUT, name));
     console.log(`[webblox] ${fetched ? "fetched" : "kept"} ${name}`);
   }
+  let index = null;
+  for (const name of ASSET_INDEX) {
+    const res = await fetch(`${base}/${name}`);
+    if (!res.ok) {
+      console.log(`[webblox] no ${name} (HTTP ${res.status})`);
+      continue;
+    }
+    const text = Buffer.from(await res.arrayBuffer()).toString("utf8");
+    await writeFile(join(OUT, name), text);
+    index = { name, text };
+    console.log(`[webblox] fetched ${name} (${(text.length / 1e3).toFixed(1)} kB)`);
+    break;
+  }
+  if (!index) throw new Error(`no asset index published for ${upload} (${ASSET_INDEX.join(", ")})`);
   for (const name of GZIP) {
     const path = join(OUT, name);
     if ((await sizeOnDisk(`${path}.gz`)) >= 0) continue;
@@ -131,18 +175,18 @@ async function main() {
     console.log(`[webblox] gzipped ${name} (${((await sizeOnDisk(`${path}.gz`)) / 1e6).toFixed(1)} MB)`);
   }
 
-  const metadata = JSON.parse(await readFile(join(OUT, "WebClient.metadata.json"), "utf8"));
-  if (!Array.isArray(metadata)) throw new Error("WebClient.metadata.json is not a file list");
-  const files = metadata.filter(entry => {
+  const files = parseAssetIndex(index.name, index.text).filter(entry => {
     // Paths are rooted at the engine base; refuse anything that would escape OUT.
-    const ok = typeof entry?.path === "string" && entry.path.startsWith("/") && !entry.path.split("/").includes("..");
-    if (!ok) console.warn(`[webblox] skipping bad metadata entry ${JSON.stringify(entry)}`);
+    const ok = typeof entry?.path === "string" && entry.path.length > 0 && !entry.path.split("/").includes("..");
+    if (!ok) console.warn(`[webblox] skipping bad ${index.name} entry ${JSON.stringify(entry)}`);
     return ok;
   });
   const total = files.reduce((sum, entry) => sum + entry.size, 0);
   console.log(`[webblox] ${files.length} content files, ${(total / 1e6).toFixed(1)} MB`);
-  const failures = await pool(files, entry =>
-    download(`${base}${encodeURI(entry.path)}`, join(OUT, entry.path), entry.size));
+  const failures = await pool(files, entry => {
+    const relative = entry.path.replace(/^\/+/, "");
+    return download(`${base}/${encodeURI(relative)}`, join(OUT, relative), entry.size);
+  });
   if (failures.length) {
     for (const message of failures) console.error(`[webblox] failed ${message}`);
     process.exit(1);
